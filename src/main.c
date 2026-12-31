@@ -13,7 +13,8 @@ static const char usage[] =
 	"  --port N       app's TCP listen port\n"
 	"  --idle-ms N    freeze after N ms idle, 0 = manual only (30000)\n"
 	"  --control PATH unix control socket\n"
-	"  --inflight-ms N  unanswered request blocks freezing (60000)\n";
+	"  --inflight-ms N  unanswered request blocks freezing (60000)\n"
+	"  --reclaim      push memory out after freezing\n";
 
 static long number(const char *s, long min, long max, const char *name)
 {
@@ -29,12 +30,13 @@ static long number(const char *s, long min, long max, const char *name)
 
 int main(int argc, char **argv)
 {
-	enum { O_PORT = 1, O_IDLE, O_CONTROL, O_INFLIGHT };
+	enum { O_PORT = 1, O_IDLE, O_CONTROL, O_INFLIGHT, O_RECLAIM };
 	static const struct option longopts[] = {
 		{ "port", required_argument, NULL, O_PORT },
 		{ "idle-ms", required_argument, NULL, O_IDLE },
 		{ "control", required_argument, NULL, O_CONTROL },
 		{ "inflight-ms", required_argument, NULL, O_INFLIGHT },
+		{ "reclaim", no_argument, NULL, O_RECLAIM },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct options opt = {
@@ -63,6 +65,9 @@ int main(int argc, char **argv)
 		case O_INFLIGHT:
 			opt.inflight_ms = number(optarg, 0, INT_MAX,
 						 "--inflight-ms");
+			break;
+		case O_RECLAIM:
+			opt.reclaim = true;
 			break;
 		default:
 			fputs(usage, stderr);

@@ -1,6 +1,7 @@
 #include "daemon.h"
 #include "cgroup.h"
 #include "idle.h"
+#include "reclaim.h"
 #include "server.h"
 #include "util.h"
 #include "watch.h"
@@ -41,6 +42,7 @@ struct daemon {
 
 	struct idle idle;
 	struct watch watch;
+	struct reclaim reclaim;
 	uint64_t last_activity, next_sample, sample_every;
 
 	bool frozen;
@@ -123,6 +125,12 @@ static void abort_freeze(struct daemon *d, const char *reason)
 	answer_waiters(d, reason);
 }
 
+/* Nothing left to do to the frozen app. */
+static void freeze_done(struct daemon *d)
+{
+	answer_waiters(d, NULL);
+}
+
 static void freeze(struct daemon *d)
 {
 	const char *refusal;
@@ -153,7 +161,11 @@ static void freeze(struct daemon *d)
 	d->freezes++;
 	event("frozen", ",\"freeze_us\":%" PRIu64,
 	      (froze - start) / US_NS);
-	answer_waiters(d, NULL);
+	/* Reclaim runs from the loop, so a wake can cut it short. */
+	if (d->opt->reclaim)
+		reclaim_start(&d->reclaim, &d->cg);
+	else
+		freeze_done(d);
 }
 
 static void wake(struct daemon *d, const char *reason)
@@ -164,6 +176,10 @@ static void wake(struct daemon *d, const char *reason)
 		return;
 	event("wake", ",\"reason\":\"%s\"", reason);
 	watch_close(&d->watch);
+	if (d->reclaim.active) {
+		d->reclaim.active = false;
+		answer_waiters(d, "woken during reclaim");
+	}
 	start = now_ns();
 	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
 		die("thaw: %s", strerror(errno));
@@ -212,10 +228,10 @@ static void command(struct daemon *d, int i)
 			return;
 		}
 		c->waiting = true;
-		if (d->frozen)
-			answer_waiters(d, NULL);
-		else
+		if (!d->frozen)
 			freeze(d);
+		else if (!d->reclaim.active)
+			answer_waiters(d, NULL);
 	} else if (strcmp(c->buf, "thaw") == 0) {
 		wake(d, "control");
 		status_json(d, out, sizeof(out));
@@ -344,7 +360,9 @@ static void loop(struct daemon *d)
 		}
 		if (!d->frozen && !d->stop_deadline && d->next_sample < next)
 			next = d->next_sample;
-		if (next != UINT64_MAX)
+		if (d->reclaim.active)
+			timeout = 0;
+		else if (next != UINT64_MAX)
 			timeout = next > now ?
 				  (int)((next - now) / MS_NS) + 1 : 0;
 
@@ -365,8 +383,12 @@ static void loop(struct daemon *d)
 			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
 				command(d, (int)(tag - TAG_CLIENT));
 		}
-		if (!d->app_exited)
-			tick(d, now_ns());
+		if (d->app_exited)
+			break;
+		tick(d, now_ns());
+		/* One chunk per pass, after any pending wake was handled. */
+		if (d->reclaim.active && reclaim_step(&d->reclaim, &d->cg))
+			freeze_done(d);
 	}
 }
 
