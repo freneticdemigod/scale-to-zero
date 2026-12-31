@@ -80,32 +80,54 @@ void server_init(struct server *s, int epfd, uint32_t tag)
 		s->clients[i].fd = -1;
 }
 
+/*
+ * A free slot; when there is none, the one held longest without completing a
+ * request, so that silent clients cannot shut everyone else out.
+ */
+static int take_slot(struct server *s)
+{
+	int oldest = -1;
+
+	for (int i = 0; i < MAX_CLIENTS; i++) {
+		struct client *c = &s->clients[i];
+
+		if (c->fd < 0)
+			return i;
+		if (!c->waiting && (oldest < 0 ||
+				    c->deadline < s->clients[oldest].deadline))
+			oldest = i;
+	}
+	if (oldest >= 0)
+		server_drop(s, oldest);
+	return oldest;
+}
+
 void server_accept(struct server *s, int listen_fd, enum client_kind kind)
 {
 	int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	int i;
 
 	if (fd < 0) {
 		if (errno != EAGAIN && errno != ECONNABORTED)
 			warn("accept: %s", strerror(errno));
 		return;
 	}
-	for (int i = 0; i < MAX_CLIENTS; i++) {
+	i = take_slot(s);
+	if (i >= 0) {
 		struct client *c = &s->clients[i];
 		struct epoll_event ev = {
 			.events = EPOLLIN,
 			.data.u32 = s->tag + (uint32_t)i,
 		};
 
-		if (c->fd >= 0)
-			continue;
-		if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
-			break;
-		c->fd = fd;
-		c->kind = kind;
-		c->waiting = false;
-		c->len = 0;
-		c->deadline = now_ns() + CLIENT_TIMEOUT_NS;
-		return;
+		if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, fd, &ev) == 0) {
+			c->fd = fd;
+			c->kind = kind;
+			c->waiting = false;
+			c->len = 0;
+			c->deadline = now_ns() + CLIENT_TIMEOUT_NS;
+			return;
+		}
 	}
 	close(fd);
 }

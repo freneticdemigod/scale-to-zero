@@ -238,6 +238,16 @@ class ControlTest(ZerodCase):
         self.assertEqual(first.status()["app_pid"], first.app_pid)
 
 
+    def test_silent_clients_do_not_lock_others_out(self):
+        daemon = self.start(*MANUAL)
+        for _ in range(40):
+            sock = socket.create_connection(
+                ("127.0.0.1", daemon.health_port), timeout=5)
+            self.addCleanup(sock.close)
+        self.assertEqual(daemon.command("status", 2)["state"], "running")
+        self.assertEqual(fetch(daemon.health_port, timeout=2)[0], 200)
+
+
 class HealthTest(ZerodCase):
     def health(self, daemon):
         conn = Conn(daemon.health_port, timeout=5)
