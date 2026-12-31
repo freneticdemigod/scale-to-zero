@@ -3,6 +3,7 @@
 #include "idle.h"
 #include "server.h"
 #include "util.h"
+#include "watch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,7 +23,7 @@
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
 
-enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_CLIENT };
+enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_WATCH, TAG_CLIENT };
 
 struct daemon {
 	const struct options *opt;
@@ -38,6 +40,7 @@ struct daemon {
 	uint64_t stop_deadline;	/* 0 until asked to stop */
 
 	struct idle idle;
+	struct watch watch;
 	uint64_t last_activity, next_sample, sample_every;
 
 	bool frozen;
@@ -122,23 +125,34 @@ static void abort_freeze(struct daemon *d, const char *reason)
 
 static void freeze(struct daemon *d)
 {
-	uint64_t start = now_ns();
+	const char *refusal;
+	uint64_t start, froze;
 
+	/* Fresh listener and history for the checks below. */
+	idle_sample(&d->idle, &d->cg);
+	start = now_ns();
 	if (cg_freeze(&d->cg, true, FREEZE_TIMEOUT_MS) < 0) {
 		warn("freeze: %s", strerror(errno));
 		abort_freeze(d, "timeout");
 		return;
 	}
-	/* A connection may have arrived while we were freezing. */
-	if (d->idle.listener >= 0 && readable(d->idle.listener)) {
-		d->last_activity = now_ns();
-		abort_freeze(d, "queued_connection");
+	froze = now_ns();
+	/* Anything that arrived while we were freezing is checked here. */
+	refusal = watch_open(&d->watch, &d->idle, &d->cg);
+	if (!refusal && d->idle.listener >= 0 && readable(d->idle.listener))
+		refusal = "queued_connection";
+	if (refusal) {
+		watch_close(&d->watch);
+		d->last_activity = now_ns();	/* do not retry at once */
+		abort_freeze(d, refusal);
 		return;
 	}
+	if (d->watch.n)
+		watch_fd(d, d->watch.epfd, EPOLLIN, TAG_WATCH);
 	d->frozen = true;
 	d->freezes++;
 	event("frozen", ",\"freeze_us\":%" PRIu64,
-	      (now_ns() - start) / US_NS);
+	      (froze - start) / US_NS);
 	answer_waiters(d, NULL);
 }
 
@@ -149,6 +163,7 @@ static void wake(struct daemon *d, const char *reason)
 	if (!d->frozen)
 		return;
 	event("wake", ",\"reason\":\"%s\"", reason);
+	watch_close(&d->watch);
 	start = now_ns();
 	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
 		die("thaw: %s", strerror(errno));
@@ -343,6 +358,8 @@ static void loop(struct daemon *d)
 				signals(d);
 			else if (tag == TAG_LISTENER)
 				listener_event(d);
+			else if (tag == TAG_WATCH)
+				wake(d, "conn");
 			else if (tag == TAG_CONTROL)
 				server_accept(&d->srv, d->control_fd);
 			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
@@ -356,9 +373,11 @@ static void loop(struct daemon *d)
 int daemon_run(const struct options *opt)
 {
 	static struct daemon d;
+	struct rlimit nofile;
 
 	d.opt = opt;
 	d.control_fd = -1;
+	d.watch.epfd = -1;
 	setup_signals(&d);
 	/* Orphaned grandchildren stay our descendants, hence ptraceable. */
 	if (prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
@@ -388,6 +407,15 @@ int daemon_run(const struct options *opt)
 	if (d.sample_every < MS_NS)
 		d.sample_every = MS_NS;
 	start_app(&d);
+	/*
+	 * We may hold all of the app's sockets at once. The app keeps its own
+	 * limit: it has already forked.
+	 */
+	if (getrlimit(RLIMIT_NOFILE, &nofile) == 0) {
+		nofile.rlim_cur = nofile.rlim_max;
+		if (setrlimit(RLIMIT_NOFILE, &nofile) < 0)
+			warn("raise fd limit: %s", strerror(errno));
+	}
 	d.last_activity = d.next_sample = now_ns();
 	loop(&d);
 	idle_drop_listener(&d.idle);
