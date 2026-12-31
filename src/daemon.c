@@ -156,6 +156,13 @@ static void freeze(struct daemon *d)
 	prefetch_forget(&d->prefetch);
 	/* Fresh listener and history for the checks below. */
 	idle_sample(&d->idle, &d->cg);
+	/* It may just have dropped the listener; nothing could wake then. */
+	if (d->idle.listener < 0) {
+		d->last_activity = now_ns();
+		event("freeze_aborted", ",\"reason\":\"no_listener\"");
+		answer_waiters(d, "no_listener");
+		return;
+	}
 	start = now_ns();
 	if (cg_freeze(&d->cg, true, FREEZE_TIMEOUT_MS) < 0) {
 		warn("freeze: %s", strerror(errno));
