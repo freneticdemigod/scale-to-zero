@@ -1,6 +1,7 @@
 #include "daemon.h"
 #include "cgroup.h"
 #include "idle.h"
+#include "prefetch.h"
 #include "reclaim.h"
 #include "server.h"
 #include "util.h"
@@ -24,7 +25,7 @@
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
 
-enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_WATCH, TAG_CLIENT };
+enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_WATCH, TAG_PREFETCH, TAG_CLIENT };
 
 struct daemon {
 	const struct options *opt;
@@ -43,6 +44,7 @@ struct daemon {
 	struct idle idle;
 	struct watch watch;
 	struct reclaim reclaim;
+	struct prefetch prefetch;
 	uint64_t last_activity, next_sample, sample_every;
 
 	bool frozen;
@@ -128,6 +130,9 @@ static void abort_freeze(struct daemon *d, const char *reason)
 /* Nothing left to do to the frozen app. */
 static void freeze_done(struct daemon *d)
 {
+	/* Recorded now, off the wake path, once reclaim has settled. */
+	if (d->opt->prefetch != PREFETCH_NONE)
+		prefetch_record(&d->prefetch, &d->cg);
 	answer_waiters(d, NULL);
 }
 
@@ -136,6 +141,10 @@ static void freeze(struct daemon *d)
 	const char *refusal;
 	uint64_t start, froze;
 
+	/* A prefetch from the last wake must not fight the reclaim. */
+	atomic_store(&d->prefetch.cancel, true);
+	prefetch_finish(&d->prefetch);
+	prefetch_forget(&d->prefetch);
 	/* Fresh listener and history for the checks below. */
 	idle_sample(&d->idle, &d->cg);
 	start = now_ns();
@@ -180,10 +189,16 @@ static void wake(struct daemon *d, const char *reason)
 		d->reclaim.active = false;
 		answer_waiters(d, "woken during reclaim");
 	}
+	if (d->opt->prefetch == PREFETCH_BEFORE) {
+		prefetch_start(&d->prefetch, d->opt->prefetch_threads);
+		prefetch_finish(&d->prefetch);
+	}
 	start = now_ns();
 	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
 		die("thaw: %s", strerror(errno));
 	event("thawed", ",\"thaw_us\":%" PRIu64, (now_ns() - start) / US_NS);
+	if (d->opt->prefetch == PREFETCH_DURING)
+		prefetch_start(&d->prefetch, d->opt->prefetch_threads);
 	d->frozen = false;
 	d->wakes++;
 	d->last_activity = d->next_sample = now_ns();
@@ -378,6 +393,8 @@ static void loop(struct daemon *d)
 				listener_event(d);
 			else if (tag == TAG_WATCH)
 				wake(d, "conn");
+			else if (tag == TAG_PREFETCH)
+				prefetch_finish(&d->prefetch);
 			else if (tag == TAG_CONTROL)
 				server_accept(&d->srv, d->control_fd);
 			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
@@ -409,6 +426,8 @@ int daemon_run(const struct options *opt)
 	if (d.epfd < 0)
 		die("epoll_create1: %s", strerror(errno));
 	watch_fd(&d, d.sigfd, EPOLLIN, TAG_SIGNAL);
+	prefetch_init(&d.prefetch);
+	watch_fd(&d, d.prefetch.done_fd, EPOLLIN, TAG_PREFETCH);
 	server_init(&d.srv, d.epfd, TAG_CLIENT);
 	if (opt->control) {
 		d.control_fd = listen_unix(opt->control);
@@ -440,6 +459,8 @@ int daemon_run(const struct options *opt)
 	}
 	d.last_activity = d.next_sample = now_ns();
 	loop(&d);
+	atomic_store(&d.prefetch.cancel, true);
+	prefetch_finish(&d.prefetch);
 	idle_drop_listener(&d.idle);
 
 	answer_waiters(&d, "app exited");

@@ -1,4 +1,5 @@
 #include "daemon.h"
+#include "prefetch.h"
 #include "util.h"
 
 #include <errno.h>
@@ -14,7 +15,20 @@ static const char usage[] =
 	"  --idle-ms N    freeze after N ms idle, 0 = manual only (30000)\n"
 	"  --control PATH unix control socket\n"
 	"  --inflight-ms N  unanswered request blocks freezing (60000)\n"
-	"  --reclaim      push memory out after freezing\n";
+	"  --reclaim      push memory out after freezing\n"
+	"  --prefetch MODE  none, before or during the thaw (none)\n"
+	"  --prefetch-threads N  (4)\n";
+
+static enum prefetch_mode prefetch_mode(const char *s)
+{
+	if (strcmp(s, "none") == 0)
+		return PREFETCH_NONE;
+	if (strcmp(s, "before") == 0)
+		return PREFETCH_BEFORE;
+	if (strcmp(s, "during") == 0)
+		return PREFETCH_DURING;
+	die("bad value for --prefetch: %s", s);
+}
 
 static long number(const char *s, long min, long max, const char *name)
 {
@@ -30,18 +44,22 @@ static long number(const char *s, long min, long max, const char *name)
 
 int main(int argc, char **argv)
 {
-	enum { O_PORT = 1, O_IDLE, O_CONTROL, O_INFLIGHT, O_RECLAIM };
+	enum { O_PORT = 1, O_IDLE, O_CONTROL, O_INFLIGHT, O_RECLAIM, O_PREFETCH,
+	       O_THREADS };
 	static const struct option longopts[] = {
 		{ "port", required_argument, NULL, O_PORT },
 		{ "idle-ms", required_argument, NULL, O_IDLE },
 		{ "control", required_argument, NULL, O_CONTROL },
 		{ "inflight-ms", required_argument, NULL, O_INFLIGHT },
 		{ "reclaim", no_argument, NULL, O_RECLAIM },
+		{ "prefetch", required_argument, NULL, O_PREFETCH },
+		{ "prefetch-threads", required_argument, NULL, O_THREADS },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct options opt = {
 		.idle_ms = 30000,
 		.inflight_ms = 60000,
+		.prefetch_threads = 4,
 	};
 	int c;
 
@@ -68,6 +86,14 @@ int main(int argc, char **argv)
 			break;
 		case O_RECLAIM:
 			opt.reclaim = true;
+			break;
+		case O_PREFETCH:
+			opt.prefetch = prefetch_mode(optarg);
+			break;
+		case O_THREADS:
+			opt.prefetch_threads = (int)number(
+				optarg, 1, PREFETCH_MAX_THREADS,
+				"--prefetch-threads");
 			break;
 		default:
 			fputs(usage, stderr);

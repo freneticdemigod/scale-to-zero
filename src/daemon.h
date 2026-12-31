@@ -3,12 +3,16 @@
 
 #include <stdbool.h>
 
+enum prefetch_mode { PREFETCH_NONE, PREFETCH_BEFORE, PREFETCH_DURING };
+
 struct options {
 	int port;
 	long idle_ms;
 	long inflight_ms;
 	const char *control;
 	bool reclaim;
+	enum prefetch_mode prefetch;
+	int prefetch_threads;
 	char **cmd;
 };
 
