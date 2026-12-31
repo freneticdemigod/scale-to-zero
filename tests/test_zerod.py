@@ -207,7 +207,9 @@ class IdleTest(ZerodCase):
         self.assertEqual(conn.get("/slow?ms=3000"), (200, b"slow\n"))
         elapsed = time.monotonic() - start
         during = daemon.events[mark:]
-        self.assertEqual([e for e in during if e["ev"] == "frozen"], [],
+        # Not even attempted: the sampler knows, not only the last check.
+        self.assertEqual([e for e in during
+                          if e["ev"] in ("frozen", "freeze_aborted")], [],
                          daemon.log())
         self.assertLess(elapsed, 4.5)
         daemon.wait_event("frozen", mark)
@@ -246,6 +248,100 @@ class ControlTest(ZerodCase):
             self.addCleanup(sock.close)
         self.assertEqual(daemon.command("status", 2)["state"], "running")
         self.assertEqual(fetch(daemon.health_port, timeout=2)[0], 200)
+
+
+class ActivityTest(ZerodCase):
+    """What keeps a running app from being frozen."""
+
+    def script(self, body, *options):
+        port = free_port()
+        app = ("import socket, time\n"
+               "s = socket.create_server(('127.0.0.1', %d))\n"
+               "print('ready', flush=True)\n" % port) + body
+        return self.start(*options, port=port, command=[PYTHON, "-c", app])
+
+    def refusal(self, daemon):
+        try:
+            daemon.command("freeze")
+        except AssertionError as exc:
+            return str(exc).split("'error': '")[1].split("'")[0]
+        return None
+
+    def assert_stays_running(self, daemon, request):
+        request()
+        mark = daemon.mark()
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            request()
+            time.sleep(0.1)
+        self.assertEqual(daemon.seen("frozen", mark), [], daemon.log())
+
+    def test_traffic_on_an_open_connection(self):
+        daemon = self.start(*IDLE)
+        conn = self.connect(daemon)
+        self.assert_stays_running(daemon, lambda: conn.get("/"))
+
+    def test_short_lived_connections(self):
+        daemon = self.start(*IDLE)
+        self.assert_stays_running(daemon, lambda: fetch(daemon.port))
+
+    def test_cpu_use_without_traffic(self):
+        daemon = self.script("end = time.monotonic() + 2\n"
+                             "while time.monotonic() < end:\n    pass\n"
+                             "print('done', flush=True)\n"
+                             "time.sleep(60)\n", *IDLE)
+        wait_for(lambda: "done" in daemon.output, 10, "busy loop")
+        self.assertEqual(daemon.seen("frozen"), [], daemon.log())
+        daemon.wait_event("frozen")
+
+    def test_manual_freeze_refuses_a_queued_connection(self):
+        daemon = self.script("time.sleep(60)\n", *MANUAL)
+        client = socket.create_connection(("127.0.0.1", daemon.port), 5)
+        self.addCleanup(client.close)
+        self.assertEqual(self.refusal(daemon), "queued_connection")
+        self.assert_running(daemon)
+
+    def test_manual_freeze_refuses_unread_data(self):
+        daemon = self.script("c = s.accept()[0]\n"
+                             "print('accepted', flush=True)\n"
+                             "time.sleep(60)\n", *MANUAL)
+        client = socket.create_connection(("127.0.0.1", daemon.port), 5)
+        self.addCleanup(client.close)
+        client.sendall(b"x")
+        wait_for(lambda: "accepted" in daemon.output, 5, "accept")
+        self.assertEqual(self.refusal(daemon), "unread_data")
+        self.assert_running(daemon)
+
+    def test_manual_freeze_refuses_a_request_in_flight(self):
+        daemon = self.start(*MANUAL)
+        conn = self.connect(daemon)
+        conn.send("/slow?ms=1000")
+        time.sleep(0.2)
+        self.assertEqual(self.refusal(daemon), "in_flight")
+        self.assertEqual(conn.response(), (200, b"slow\n"))
+
+    def test_unsent_response_is_in_flight(self):
+        daemon = self.script("c = s.accept()[0]\n"
+                             "c.recv(1)\n"
+                             "print('sending', flush=True)\n"
+                             "c.sendall(bytes(64 << 20))\n", *MANUAL)
+        client = socket.create_connection(("127.0.0.1", daemon.port), 5)
+        self.addCleanup(client.close)
+        client.sendall(b"x")    # and never read the answer
+        wait_for(lambda: "sending" in daemon.output, 5, "send")
+        time.sleep(0.3)
+        self.assertEqual(self.refusal(daemon), "in_flight")
+
+    def test_closed_listener_is_released(self):
+        # Long enough for the daemon to have borrowed it first.
+        daemon = self.script("time.sleep(0.5)\n"
+                             "s.close()\n"
+                             "print('closed', flush=True)\n"
+                             "time.sleep(60)\n", "--idle-ms", 30000)
+        wait_for(lambda: "closed" in daemon.output, 5, "close")
+        time.sleep(0.5)
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", daemon.port), 5)
 
 
 class HealthTest(ZerodCase):
@@ -317,6 +413,17 @@ class ReclaimTest(ZerodCase):
                 fetch(daemon.port, path + "&rand=1", 30), (200, checksum))
             self.assertEqual(
                 daemon.wait_event("wake", mark)["reason"], wake_by)
+
+    def test_half_closed_control_client_gets_the_reply(self):
+        # The reply is only due once reclaim has finished.
+        daemon = self.start(*MANUAL, "--reclaim", mem=self.MEM)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(30)
+            sock.connect(daemon.control_path)
+            sock.sendall(b"freeze\n")
+            sock.shutdown(socket.SHUT_WR)
+            reply = sock.makefile("rb").readline()
+        self.assertEqual(json.loads(reply)["state"], "frozen")
 
     def test_prefetch_none(self):
         self.reclaim("none")
