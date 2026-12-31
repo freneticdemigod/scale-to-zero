@@ -16,7 +16,7 @@ enum client_kind { CLIENT_CONTROL, CLIENT_HEALTH };
 struct client {
 	int fd;			/* -1: free slot */
 	enum client_kind kind;
-	bool waiting;		/* wants a reply when the freeze completes */
+	bool waiting;		/* owed a reply when a freeze completes */
 	uint64_t deadline;
 	size_t len;
 	char buf[2048];
