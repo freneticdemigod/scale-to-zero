@@ -11,8 +11,11 @@
  * Clients of the daemon's own sockets. Everything is non-blocking: one slow
  * client must not delay a wake.
  */
+enum client_kind { CLIENT_CONTROL, CLIENT_HEALTH };
+
 struct client {
 	int fd;			/* -1: free slot */
+	enum client_kind kind;
 	bool waiting;		/* wants a reply when the freeze completes */
 	uint64_t deadline;
 	size_t len;
@@ -26,9 +29,10 @@ struct server {
 };
 
 int listen_unix(const char *path);
+int listen_local_tcp(int port);
 
 void server_init(struct server *s, int epfd, uint32_t tag);
-void server_accept(struct server *s, int listen_fd);
+void server_accept(struct server *s, int listen_fd, enum client_kind kind);
 
 /* Returns true once a whole request is buffered in clients[i]. */
 bool server_read(struct server *s, int i);

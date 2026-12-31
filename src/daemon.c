@@ -6,6 +6,7 @@
 #include "server.h"
 #include "util.h"
 #include "watch.h"
+#include "watchdog.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -25,7 +26,7 @@
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
 
-enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_WATCH, TAG_PREFETCH, TAG_CLIENT };
+enum { TAG_SIGNAL, TAG_CONTROL, TAG_HEALTH, TAG_LISTENER, TAG_WATCH, TAG_PREFETCH, TAG_CLIENT };
 
 struct daemon {
 	const struct options *opt;
@@ -34,6 +35,8 @@ struct daemon {
 	int epfd;
 	int sigfd;
 	int control_fd;
+	int health_fd;
+	struct watchdog watchdog;
 	sigset_t old_mask;
 
 	pid_t app;
@@ -48,6 +51,7 @@ struct daemon {
 	uint64_t last_activity, next_sample, sample_every;
 
 	bool frozen;
+	uint64_t frozen_at;
 	unsigned long wakes, freezes;
 };
 
@@ -167,6 +171,7 @@ static void freeze(struct daemon *d)
 	if (d->watch.n)
 		watch_fd(d, d->watch.epfd, EPOLLIN, TAG_WATCH);
 	d->frozen = true;
+	d->frozen_at = froze;
 	d->freezes++;
 	event("frozen", ",\"freeze_us\":%" PRIu64,
 	      (froze - start) / US_NS);
@@ -254,6 +259,43 @@ static void command(struct daemon *d, int i)
 	} else {
 		reply_error(d, i, "unknown command");
 	}
+}
+
+/* Answered by us alone, so that a health check never wakes the app. */
+static void health(struct daemon *d, int i)
+{
+	struct client *c = &d->srv.clients[i];
+	bool head = strncmp(c->buf, "HEAD ", 5) == 0;
+	char body[1024], out[1280];
+
+	status_json(d, body, sizeof(body));
+	snprintf(out, sizeof(out),
+		 "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+		 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+		 d->app_exited ? "503 Service Unavailable" : "200 OK",
+		 strlen(body), head ? "" : body);
+	server_reply(&d->srv, i, out);
+}
+
+static void client_event(struct daemon *d, int i)
+{
+	if (!server_read(&d->srv, i))
+		return;
+	if (d->srv.clients[i].kind == CLIENT_HEALTH)
+		health(d, i);
+	else
+		command(d, i);
+}
+
+/* Whoever is already waiting on the health port learns that we are done. */
+static void health_goodbye(struct daemon *d)
+{
+	if (d->health_fd < 0)
+		return;
+	server_accept(&d->srv, d->health_fd, CLIENT_HEALTH);
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (d->srv.clients[i].kind == CLIENT_HEALTH)
+			client_event(d, i);
 }
 
 /* Also collects orphans, which reparent to us as subreaper. */
@@ -375,6 +417,17 @@ static void loop(struct daemon *d)
 		}
 		if (!d->frozen && !d->stop_deadline && d->next_sample < next)
 			next = d->next_sample;
+		if (d->frozen && d->opt->max_freeze_ms) {
+			uint64_t end = d->frozen_at +
+				       (uint64_t)d->opt->max_freeze_ms * MS_NS;
+
+			if (now >= end) {
+				wake(d, "max_freeze");
+				continue;
+			}
+			if (end < next)
+				next = end;
+		}
 		if (d->reclaim.active)
 			timeout = 0;
 		else if (next != UINT64_MAX)
@@ -396,9 +449,13 @@ static void loop(struct daemon *d)
 			else if (tag == TAG_PREFETCH)
 				prefetch_finish(&d->prefetch);
 			else if (tag == TAG_CONTROL)
-				server_accept(&d->srv, d->control_fd);
-			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
-				command(d, (int)(tag - TAG_CLIENT));
+				server_accept(&d->srv, d->control_fd,
+					      CLIENT_CONTROL);
+			else if (tag == TAG_HEALTH)
+				server_accept(&d->srv, d->health_fd,
+					      CLIENT_HEALTH);
+			else
+				client_event(d, (int)(tag - TAG_CLIENT));
 		}
 		if (d->app_exited)
 			break;
@@ -416,12 +473,15 @@ int daemon_run(const struct options *opt)
 
 	d.opt = opt;
 	d.control_fd = -1;
+	d.health_fd = -1;
 	d.watch.epfd = -1;
 	setup_signals(&d);
 	/* Orphaned grandchildren stay our descendants, hence ptraceable. */
 	if (prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
 		die("PR_SET_CHILD_SUBREAPER: %s", strerror(errno));
 	cg_setup(&d.cg);
+	/* Forked first, so that it inherits none of our sockets. */
+	watchdog_start(&d.watchdog, &d.cg);
 	d.epfd = epoll_create1(EPOLL_CLOEXEC);
 	if (d.epfd < 0)
 		die("epoll_create1: %s", strerror(errno));
@@ -447,6 +507,10 @@ int daemon_run(const struct options *opt)
 		d.sample_every = (uint64_t)opt->idle_ms * MS_NS / 10;
 	if (d.sample_every < MS_NS)
 		d.sample_every = MS_NS;
+	if (opt->health_port) {
+		d.health_fd = listen_local_tcp(opt->health_port);
+		watch_fd(&d, d.health_fd, EPOLLIN, TAG_HEALTH);
+	}
 	start_app(&d);
 	/*
 	 * We may hold all of the app's sockets at once. The app keeps its own
@@ -464,9 +528,11 @@ int daemon_run(const struct options *opt)
 	idle_drop_listener(&d.idle);
 
 	answer_waiters(&d, "app exited");
+	health_goodbye(&d);
 	cg_kill(&d.cg);	/* stragglers the app left behind */
 	while (waitpid(-1, NULL, WNOHANG) > 0)
 		;
+	watchdog_stop(&d.watchdog);
 	cg_teardown(&d.cg);
 	if (opt->control)
 		unlink(opt->control);

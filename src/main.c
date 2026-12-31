@@ -17,7 +17,9 @@ static const char usage[] =
 	"  --inflight-ms N  unanswered request blocks freezing (60000)\n"
 	"  --reclaim      push memory out after freezing\n"
 	"  --prefetch MODE  none, before or during the thaw (none)\n"
-	"  --prefetch-threads N  (4)\n";
+	"  --prefetch-threads N  (4)\n"
+	"  --health-port N  health endpoint answered by zerod on 127.0.0.1\n"
+	"  --max-freeze-ms N  thaw after N ms frozen, 0 = off (0)\n";
 
 static enum prefetch_mode prefetch_mode(const char *s)
 {
@@ -45,7 +47,8 @@ static long number(const char *s, long min, long max, const char *name)
 int main(int argc, char **argv)
 {
 	enum { O_PORT = 1, O_IDLE, O_CONTROL, O_INFLIGHT, O_RECLAIM, O_PREFETCH,
-	       O_THREADS };
+	       O_THREADS,
+	       O_HEALTH, O_MAX_FREEZE };
 	static const struct option longopts[] = {
 		{ "port", required_argument, NULL, O_PORT },
 		{ "idle-ms", required_argument, NULL, O_IDLE },
@@ -54,6 +57,8 @@ int main(int argc, char **argv)
 		{ "reclaim", no_argument, NULL, O_RECLAIM },
 		{ "prefetch", required_argument, NULL, O_PREFETCH },
 		{ "prefetch-threads", required_argument, NULL, O_THREADS },
+		{ "health-port", required_argument, NULL, O_HEALTH },
+		{ "max-freeze-ms", required_argument, NULL, O_MAX_FREEZE },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct options opt = {
@@ -94,6 +99,14 @@ int main(int argc, char **argv)
 			opt.prefetch_threads = (int)number(
 				optarg, 1, PREFETCH_MAX_THREADS,
 				"--prefetch-threads");
+			break;
+		case O_HEALTH:
+			opt.health_port = (int)number(optarg, 1, 65535,
+						      "--health-port");
+			break;
+		case O_MAX_FREEZE:
+			opt.max_freeze_ms = number(optarg, 0, INT_MAX,
+						   "--max-freeze-ms");
 			break;
 		default:
 			fputs(usage, stderr);

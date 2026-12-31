@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -30,6 +31,24 @@ int listen_unix(const char *path)
 	return fd;
 }
 
+int listen_local_tcp(int port)
+{
+	struct sockaddr_in sa = {
+		.sin_family = AF_INET,
+		.sin_port = htons((uint16_t)port),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	int one = 1;
+
+	if (fd < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+	    bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+	    listen(fd, 64) < 0)
+		die("health port %d: %s", port, strerror(errno));
+	return fd;
+}
+
 void server_init(struct server *s, int epfd, uint32_t tag)
 {
 	s->epfd = epfd;
@@ -38,7 +57,7 @@ void server_init(struct server *s, int epfd, uint32_t tag)
 		s->clients[i].fd = -1;
 }
 
-void server_accept(struct server *s, int listen_fd)
+void server_accept(struct server *s, int listen_fd, enum client_kind kind)
 {
 	int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 
@@ -59,6 +78,7 @@ void server_accept(struct server *s, int listen_fd)
 		if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
 			break;
 		c->fd = fd;
+		c->kind = kind;
 		c->waiting = false;
 		c->len = 0;
 		c->deadline = now_ns() + CLIENT_TIMEOUT_NS;
@@ -98,7 +118,9 @@ bool server_read(struct server *s, int i)
 	}
 	c->len += (size_t)n;
 	c->buf[c->len] = '\0';
-	if (memchr(c->buf, '\n', c->len))
+	/* A command is one line; an HTTP request ends with an empty one. */
+	if (c->kind == CLIENT_CONTROL ? strchr(c->buf, '\n') != NULL :
+	    strstr(c->buf, "\r\n\r\n") || strstr(c->buf, "\n\n"))
 		return true;
 	if (c->len == sizeof(c->buf) - 1)
 		server_drop(s, i);

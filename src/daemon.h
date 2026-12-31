@@ -10,6 +10,8 @@ struct options {
 	long idle_ms;
 	long inflight_ms;
 	const char *control;
+	int health_port;	/* 0 = none */
+	long max_freeze_ms;	/* 0 = off */
 	bool reclaim;
 	enum prefetch_mode prefetch;
 	int prefetch_threads;
