@@ -37,6 +37,9 @@ void server_accept(struct server *s, int listen_fd, enum client_kind kind);
 /* Returns true once a whole request is buffered in clients[i]. */
 bool server_read(struct server *s, int i);
 
+/* The reply will come later; until then only a full hangup matters. */
+void server_wait(struct server *s, int i);
+
 /* Send, then close the client. */
 void server_reply(struct server *s, int i, const char *data);
 void server_drop(struct server *s, int i);

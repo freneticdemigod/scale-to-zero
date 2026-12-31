@@ -50,6 +50,9 @@ static void add_file(struct prefetch *p, const char *path, uint64_t ino,
 	for (int i = 0; i < p->nfiles; i++)
 		if (p->files[i].ino == ino && p->files[i].off == off)
 			return;
+	/* Check before opening: opening a device can have effects. */
+	if (stat(path, &st) < 0 || !S_ISREG(st.st_mode))
+		return;
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
 	if (fd < 0)	/* deleted or unreadable: only a lost hint */
 		return;

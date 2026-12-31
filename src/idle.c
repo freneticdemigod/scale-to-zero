@@ -151,9 +151,14 @@ void idle_sample(struct idle *id, const struct cgroup *cg)
 		return;
 	if (sockets_visit(id->pids, n, sample_socket, id) < 0) {
 		/* What we cannot see might be busy. */
+		if (!id->blind)
+			warn("cannot borrow the app's sockets; not freezing "
+			     "while that lasts");
+		id->blind = true;
 		id->active = true;
 		return;
 	}
+	id->blind = false;
 	/* The app closed it: our reference must not keep the port open. */
 	if (!id->listener_seen)
 		idle_drop_listener(id);

@@ -34,6 +34,7 @@ struct idle {
 
 	bool active, inflight;	/* results of the last sample */
 	bool listener_seen;
+	bool blind;		/* last visit was incomplete */
 };
 
 /* True if a request on this connection still awaits its response. */

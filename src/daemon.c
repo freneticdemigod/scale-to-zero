@@ -26,7 +26,10 @@
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
 
-enum { TAG_SIGNAL, TAG_CONTROL, TAG_HEALTH, TAG_LISTENER, TAG_WATCH, TAG_PREFETCH, TAG_CLIENT };
+enum {
+	TAG_SIGNAL, TAG_CONTROL, TAG_HEALTH, TAG_LISTENER, TAG_WATCH,
+	TAG_PREFETCH, TAG_CLIENT,
+};
 
 struct daemon {
 	const struct options *opt;
@@ -128,6 +131,7 @@ static void abort_freeze(struct daemon *d, const char *reason)
 	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
 		die("thaw after aborted freeze: %s", strerror(errno));
 	event("freeze_aborted", ",\"reason\":\"%s\"", reason);
+	d->last_activity = now_ns();	/* do not retry at once */
 	answer_waiters(d, reason);
 }
 
@@ -164,7 +168,6 @@ static void freeze(struct daemon *d)
 		refusal = "queued_connection";
 	if (refusal) {
 		watch_close(&d->watch);
-		d->last_activity = now_ns();	/* do not retry at once */
 		abort_freeze(d, refusal);
 		return;
 	}
@@ -247,7 +250,7 @@ static void command(struct daemon *d, int i)
 			reply_error(d, i, "stopping");
 			return;
 		}
-		c->waiting = true;
+		server_wait(&d->srv, i);
 		if (!d->frozen)
 			freeze(d);
 		else if (!d->reclaim.active)
@@ -305,6 +308,9 @@ static void reap(struct daemon *d)
 	pid_t pid;
 
 	while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+		if (pid == d->watchdog.pid)
+			warn("watchdog died: a SIGKILL would now leave the "
+			     "app frozen");
 		if (pid != d->app)
 			continue;
 		d->app_exited = true;
@@ -328,7 +334,8 @@ static void signals(struct daemon *d)
 		wake(d, "signal");
 		if (d->app_exited)
 			continue;
-		if (!d->stop_deadline)
+		/* SIGHUP may only mean "reload": no deadline for that. */
+		if (sig != SIGHUP && !d->stop_deadline)
 			d->stop_deadline = now_ns() + STOP_GRACE_NS;
 		/* The app leads its own group, so workers get it too. */
 		if (kill(-d->app, sig) < 0)
@@ -344,11 +351,13 @@ static void setup_signals(struct daemon *d)
 	sigaddset(&mask, SIGCHLD);
 	sigaddset(&mask, SIGTERM);
 	sigaddset(&mask, SIGINT);
+	sigaddset(&mask, SIGHUP);
 	if (sigprocmask(SIG_BLOCK, &mask, &d->old_mask) < 0)
 		die("sigprocmask: %s", strerror(errno));
 	/* A shell may have started us with SIGINT ignored. */
 	signal(SIGINT, SIG_DFL);
 	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
 	signal(SIGPIPE, SIG_IGN);
 	d->sigfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
 	if (d->sigfd < 0)

@@ -127,6 +127,17 @@ bool server_read(struct server *s, int i)
 	return false;
 }
 
+void server_wait(struct server *s, int i)
+{
+	struct epoll_event ev = { .data.u32 = s->tag + (uint32_t)i };
+	struct client *c = &s->clients[i];
+
+	c->waiting = true;
+	/* A client may half-close after its command and still be reading. */
+	if (epoll_ctl(s->epfd, EPOLL_CTL_MOD, c->fd, &ev) < 0)
+		warn("epoll_ctl mod: %s", strerror(errno));
+}
+
 void server_reply(struct server *s, int i, const char *data)
 {
 	struct client *c = &s->clients[i];
