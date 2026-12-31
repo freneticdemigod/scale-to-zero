@@ -25,6 +25,7 @@
 
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
+#define RELOAD_GRACE_NS (1000 * MS_NS)
 
 enum {
 	TAG_SIGNAL, TAG_CONTROL, TAG_HEALTH, TAG_LISTENER, TAG_WATCH,
@@ -337,6 +338,12 @@ static void signals(struct daemon *d)
 		/* SIGHUP may only mean "reload": no deadline for that. */
 		if (sig != SIGHUP && !d->stop_deadline)
 			d->stop_deadline = now_ns() + STOP_GRACE_NS;
+		/*
+		 * A reload or shutdown closes the listener and may bind the
+		 * port again at once, which our reference would prevent.
+		 */
+		idle_drop_listener(&d->idle);
+		d->next_sample = now_ns() + RELOAD_GRACE_NS;
 		/* The app leads its own group, so workers get it too. */
 		if (kill(-d->app, sig) < 0)
 			kill(d->app, sig);

@@ -337,6 +337,31 @@ class LifecycleTest(ZerodCase):
         self.assertEqual(daemon.wait_exit(), 7, daemon.log())
         self.assertEqual(daemon.wait_event("app_exit")["status"], 7)
 
+    def rebind_on(self, signum):
+        """An app that reopens its listener when signalled can do so."""
+        port = free_port()
+        app = ("import signal, socket\n"
+               "sig = signal.%s\n"
+               "signal.pthread_sigmask(signal.SIG_BLOCK, [sig])\n"
+               "s = socket.create_server(('127.0.0.1', %d))\n"
+               "print('ready', flush=True)\n"
+               "signal.sigwait([sig])\n"
+               "s.close()\n"
+               "socket.create_server(('127.0.0.1', %d))\n"
+               "print('rebound', flush=True)\n" % (signum.name, port, port))
+        daemon = self.start("--idle-ms", 30000, port=port,
+                            command=[PYTHON, "-c", app])
+        time.sleep(0.5)     # the listener has been borrowed by now
+        os.kill(daemon.pid, signum)
+        self.assertEqual(daemon.wait_exit(), 0, daemon.log())
+        self.assertIn("rebound", daemon.output, daemon.log())
+
+    def test_app_can_rebind_on_sighup(self):
+        self.rebind_on(signal.SIGHUP)
+
+    def test_app_can_rebind_on_sigterm(self):
+        self.rebind_on(signal.SIGTERM)
+
     def assert_all_gone(self, daemon):
         wait_for(lambda: not alive(daemon.app_pid), 10, "app to exit")
         wait_for(lambda: not os.path.exists(daemon.scope), 10,

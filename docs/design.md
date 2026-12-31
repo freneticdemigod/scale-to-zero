@@ -111,6 +111,10 @@ Health port: answers every HTTP request itself, 200 with the status JSON,
 - zerod exits when the app's first process does, killing any stragglers, so
   the health port's 503 only reaches requests already queued at that moment.
 - A listener the app closes is released at the next sample (at most 200 ms).
+  Until then the port stays bound, so an app that reopens it on its own
+  (not on a signal) gets EADDRINUSE unless it retries.
+- On a forwarded signal the listener is released at once. After SIGHUP it is
+  not borrowed again for 1 s, so idle freezing pauses that long.
 - `--prefetch before` runs on the wake path: the health port and control
   socket do not answer until it finishes.
 
