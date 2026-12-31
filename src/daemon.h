@@ -1,0 +1,14 @@
+#ifndef ZEROD_DAEMON_H
+#define ZEROD_DAEMON_H
+
+struct options {
+	int port;
+	long idle_ms;
+	const char *control;
+	char **cmd;
+};
+
+/* Runs the app under the daemon; returns the exit status to use. */
+int daemon_run(const struct options *opt);
+
+#endif

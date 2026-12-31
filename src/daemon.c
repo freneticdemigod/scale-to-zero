@@ -1,0 +1,323 @@
+#include "daemon.h"
+#include "cgroup.h"
+#include "server.h"
+#include "util.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define FREEZE_TIMEOUT_MS 2000
+#define STOP_GRACE_NS (10000 * MS_NS)
+
+enum { TAG_SIGNAL, TAG_CONTROL, TAG_CLIENT };
+
+struct daemon {
+	const struct options *opt;
+	struct cgroup cg;
+	struct server srv;
+	int epfd;
+	int sigfd;
+	int control_fd;
+	sigset_t old_mask;
+
+	pid_t app;
+	bool app_exited;
+	int status;		/* exit status we will return */
+	uint64_t stop_deadline;	/* 0 until asked to stop */
+
+	bool frozen;
+	unsigned long wakes, freezes;
+};
+
+static void watch_fd(struct daemon *d, int fd, uint32_t events, uint32_t tag)
+{
+	struct epoll_event ev = { .events = events, .data.u32 = tag };
+
+	if (epoll_ctl(d->epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
+		die("epoll_ctl: %s", strerror(errno));
+}
+
+static void status_json(struct daemon *d, char *out, size_t cap)
+{
+	snprintf(out, cap,
+		 "{\"ok\":true,\"state\":\"%s\",\"app_pid\":%d,"
+		 "\"cgroup\":\"%s\",\"mem_current\":%" PRIu64
+		 ",\"swap_current\":%" PRIu64 ",\"wakes\":%lu,"
+		 "\"freezes\":%lu}\n",
+		 d->frozen ? "frozen" : "running", (int)d->app, d->cg.work,
+		 cg_value(&d->cg, "memory.current"),
+		 cg_value(&d->cg, "memory.swap.current"), d->wakes,
+		 d->freezes);
+}
+
+static void reply_error(struct daemon *d, int i, const char *why)
+{
+	char out[128];
+
+	snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}\n", why);
+	server_reply(&d->srv, i, out);
+}
+
+/* Answer everyone who asked for a freeze; why is NULL on success. */
+static void answer_waiters(struct daemon *d, const char *why)
+{
+	char out[1024];
+
+	for (int i = 0; i < MAX_CLIENTS; i++) {
+		if (d->srv.clients[i].fd < 0 || !d->srv.clients[i].waiting)
+			continue;
+		if (why) {
+			reply_error(d, i, why);
+		} else {
+			status_json(d, out, sizeof(out));
+			server_reply(&d->srv, i, out);
+		}
+	}
+}
+
+static void abort_freeze(struct daemon *d, const char *reason)
+{
+	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
+		die("thaw after aborted freeze: %s", strerror(errno));
+	event("freeze_aborted", ",\"reason\":\"%s\"", reason);
+	answer_waiters(d, reason);
+}
+
+static void freeze(struct daemon *d)
+{
+	uint64_t start = now_ns();
+
+	if (cg_freeze(&d->cg, true, FREEZE_TIMEOUT_MS) < 0) {
+		warn("freeze: %s", strerror(errno));
+		abort_freeze(d, "timeout");
+		return;
+	}
+	d->frozen = true;
+	d->freezes++;
+	event("frozen", ",\"freeze_us\":%" PRIu64,
+	      (now_ns() - start) / US_NS);
+	answer_waiters(d, NULL);
+}
+
+static void wake(struct daemon *d, const char *reason)
+{
+	uint64_t start;
+
+	if (!d->frozen)
+		return;
+	event("wake", ",\"reason\":\"%s\"", reason);
+	start = now_ns();
+	if (cg_freeze(&d->cg, false, FREEZE_TIMEOUT_MS) < 0)
+		die("thaw: %s", strerror(errno));
+	event("thawed", ",\"thaw_us\":%" PRIu64, (now_ns() - start) / US_NS);
+	d->frozen = false;
+	d->wakes++;
+}
+
+static void command(struct daemon *d, int i)
+{
+	struct client *c = &d->srv.clients[i];
+	char out[1024];
+
+	c->buf[strcspn(c->buf, "\r\n")] = '\0';
+	if (strcmp(c->buf, "status") == 0) {
+		status_json(d, out, sizeof(out));
+		server_reply(&d->srv, i, out);
+	} else if (strcmp(c->buf, "freeze") == 0) {
+		if (d->stop_deadline) {
+			reply_error(d, i, "stopping");
+			return;
+		}
+		c->waiting = true;
+		if (d->frozen)
+			answer_waiters(d, NULL);
+		else
+			freeze(d);
+	} else if (strcmp(c->buf, "thaw") == 0) {
+		wake(d, "control");
+		status_json(d, out, sizeof(out));
+		server_reply(&d->srv, i, out);
+	} else {
+		reply_error(d, i, "unknown command");
+	}
+}
+
+/* Also collects orphans, which reparent to us as subreaper. */
+static void reap(struct daemon *d)
+{
+	int st;
+	pid_t pid;
+
+	while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+		if (pid != d->app)
+			continue;
+		d->app_exited = true;
+		d->status = WIFEXITED(st) ? WEXITSTATUS(st) :
+					    128 + WTERMSIG(st);
+		event("app_exit", ",\"status\":%d", d->status);
+	}
+}
+
+static void signals(struct daemon *d)
+{
+	struct signalfd_siginfo si;
+
+	while (read(d->sigfd, &si, sizeof(si)) == sizeof(si)) {
+		int sig = (int)si.ssi_signo;
+
+		if (sig == SIGCHLD) {
+			reap(d);
+			continue;
+		}
+		wake(d, "signal");
+		if (d->app_exited)
+			continue;
+		if (!d->stop_deadline)
+			d->stop_deadline = now_ns() + STOP_GRACE_NS;
+		/* The app leads its own group, so workers get it too. */
+		if (kill(-d->app, sig) < 0)
+			kill(d->app, sig);
+	}
+}
+
+static void setup_signals(struct daemon *d)
+{
+	sigset_t mask;
+
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGCHLD);
+	sigaddset(&mask, SIGTERM);
+	sigaddset(&mask, SIGINT);
+	if (sigprocmask(SIG_BLOCK, &mask, &d->old_mask) < 0)
+		die("sigprocmask: %s", strerror(errno));
+	/* A shell may have started us with SIGINT ignored. */
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGPIPE, SIG_IGN);
+	d->sigfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+	if (d->sigfd < 0)
+		die("signalfd: %s", strerror(errno));
+}
+
+/*
+ * The child waits on a pipe until it has been moved into the workload cgroup,
+ * so that all its memory is charged there and it can never escape a freeze.
+ * A second close-on-exec pipe tells us whether exec worked.
+ */
+static void start_app(struct daemon *d)
+{
+	int go[2], failed[2];
+	int err = 0;
+	char byte = 0;
+
+	if (pipe2(go, O_CLOEXEC) < 0 || pipe2(failed, O_CLOEXEC) < 0)
+		die("pipe: %s", strerror(errno));
+	d->app = fork();
+	if (d->app < 0)
+		die("fork: %s", strerror(errno));
+	if (d->app == 0) {
+		close(go[1]);
+		setpgid(0, 0);
+		signal(SIGPIPE, SIG_DFL);
+		sigprocmask(SIG_SETMASK, &d->old_mask, NULL);
+		if (read(go[0], &byte, 1) != 1)
+			_exit(127);
+		execvp(d->opt->cmd[0], d->opt->cmd);
+		err = errno;
+		if (write(failed[1], &err, sizeof(err)) < 0)
+			_exit(126);
+		_exit(127);
+	}
+	close(go[0]);
+	close(failed[1]);
+	setpgid(d->app, d->app);
+	if (cg_add(&d->cg, d->app) < 0) {
+		warn("move app into cgroup: %s", strerror(errno));
+		kill(d->app, SIGKILL);
+	} else if (write(go[1], &byte, 1) != 1) {
+		warn("release app: %s", strerror(errno));
+	}
+	close(go[1]);
+	if (read(failed[0], &err, sizeof(err)) == sizeof(err))
+		warn("exec %s: %s", d->opt->cmd[0], strerror(err));
+	close(failed[0]);
+	event("started", ",\"app_pid\":%d", (int)d->app);
+}
+
+static void loop(struct daemon *d)
+{
+	while (!d->app_exited) {
+		struct epoll_event evs[64];
+		uint64_t now = now_ns();
+		uint64_t next = server_expire(&d->srv, now);
+		int timeout = -1;
+		int n;
+
+		if (d->stop_deadline) {
+			if (now >= d->stop_deadline)
+				cg_kill(&d->cg);
+			else if (d->stop_deadline < next)
+				next = d->stop_deadline;
+		}
+		if (next != UINT64_MAX)
+			timeout = next > now ?
+				  (int)((next - now) / MS_NS) + 1 : 0;
+
+		n = epoll_wait(d->epfd, evs, 64, timeout);
+		if (n < 0 && errno != EINTR)
+			die("epoll_wait: %s", strerror(errno));
+		for (int i = 0; i < n; i++) {
+			uint32_t tag = evs[i].data.u32;
+
+			if (tag == TAG_SIGNAL)
+				signals(d);
+			else if (tag == TAG_CONTROL)
+				server_accept(&d->srv, d->control_fd);
+			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
+				command(d, (int)(tag - TAG_CLIENT));
+		}
+	}
+}
+
+int daemon_run(const struct options *opt)
+{
+	static struct daemon d;
+
+	d.opt = opt;
+	d.control_fd = -1;
+	setup_signals(&d);
+	/* Orphaned grandchildren stay our descendants, hence ptraceable. */
+	if (prctl(PR_SET_CHILD_SUBREAPER, 1) < 0)
+		die("PR_SET_CHILD_SUBREAPER: %s", strerror(errno));
+	cg_setup(&d.cg);
+	d.epfd = epoll_create1(EPOLL_CLOEXEC);
+	if (d.epfd < 0)
+		die("epoll_create1: %s", strerror(errno));
+	watch_fd(&d, d.sigfd, EPOLLIN, TAG_SIGNAL);
+	server_init(&d.srv, d.epfd, TAG_CLIENT);
+	if (opt->control) {
+		d.control_fd = listen_unix(opt->control);
+		watch_fd(&d, d.control_fd, EPOLLIN, TAG_CONTROL);
+	}
+	start_app(&d);
+	loop(&d);
+
+	answer_waiters(&d, "app exited");
+	cg_kill(&d.cg);	/* stragglers the app left behind */
+	while (waitpid(-1, NULL, WNOHANG) > 0)
+		;
+	cg_teardown(&d.cg);
+	if (opt->control)
+		unlink(opt->control);
+	return d.status;
+}
