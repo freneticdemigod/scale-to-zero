@@ -1,0 +1,364 @@
+"""End-to-end tests of zerod against the contract in docs/design.md.
+
+Run after `make`:  /usr/bin/python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import signal
+import socket
+import tempfile
+import time
+import unittest
+
+from common import (MEMSERVER, MIB, PYTHON, RUN_SH, ZEROD, Conn, Daemon,
+                    alive, fetch, free_port, frozen_flag, read_file, wait_for)
+
+TEST_TIMEOUT = 90
+IDLE = ("--idle-ms", 500)
+MANUAL = ("--idle-ms", 0)
+
+
+def has_swap():
+    for line in read_file("/proc/meminfo").splitlines():
+        if line.startswith("SwapTotal:"):
+            return int(line.split()[1]) > 0
+    return False
+
+
+def setUpModule():
+    missing = [p for p in (ZEROD, MEMSERVER, RUN_SH) if not os.path.exists(p)]
+    if missing:
+        raise RuntimeError("run `make` first, missing: " + ", ".join(missing))
+
+
+class Timeout(Exception):
+    pass
+
+
+def on_alarm(signum, frame):
+    raise Timeout("test exceeded %d s" % TEST_TIMEOUT)
+
+
+class ZerodCase(unittest.TestCase):
+    def setUp(self):
+        previous = signal.signal(signal.SIGALRM, on_alarm)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        signal.alarm(TEST_TIMEOUT)
+        self.addCleanup(signal.alarm, 0)
+        tmp = tempfile.TemporaryDirectory(prefix="zerod-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def start(self, *options, ready=True, **kwargs):
+        daemon = Daemon(self.tmp, *options, **kwargs)
+        # Every test therefore also checks SIGTERM leaves nothing behind.
+        self.addCleanup(daemon.close)
+        if ready:
+            daemon.wait_ready()
+        return daemon
+
+    def connect(self, daemon):
+        conn = Conn(daemon.port)
+        self.addCleanup(conn.close)
+        return conn
+
+    def assert_frozen(self, daemon):
+        self.assertEqual(frozen_flag(daemon.workload), "1", daemon.log())
+        self.assertEqual(daemon.status()["state"], "frozen")
+
+    def assert_running(self, daemon):
+        self.assertEqual(frozen_flag(daemon.workload), "0", daemon.log())
+        self.assertEqual(daemon.status()["state"], "running")
+
+
+class ManualTest(ZerodCase):
+    def test_freeze_thaw_status(self):
+        daemon = self.start(*MANUAL)
+        status = daemon.status()
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["freezes"], 0)
+        self.assertGreater(status["mem_current"], 16 * MIB)
+        self.assertTrue(daemon.workload.startswith(status["cgroup"]), status)
+        self.assertEqual(fetch(daemon.port)[1], b"ok\n")
+
+        daemon.command("freeze")
+        self.assert_frozen(daemon)
+        self.assertEqual(daemon.status()["freezes"], 1)
+        self.assertIn("freeze_us", daemon.wait_event("frozen"))
+
+        daemon.command("thaw")
+        self.assert_running(daemon)
+        self.assertIn("thaw_us", daemon.wait_event("thawed"))
+        self.assertEqual(daemon.wait_event("wake")["reason"], "control")
+        self.assertEqual(fetch(daemon.port)[1], b"ok\n")
+
+    def test_no_idle_freeze_when_idle_ms_is_zero(self):
+        daemon = self.start(*MANUAL)
+        time.sleep(1.5)
+        self.assertEqual(daemon.seen("frozen"), [])
+        self.assert_running(daemon)
+
+    def test_max_freeze_thaws(self):
+        daemon = self.start(*MANUAL, "--max-freeze-ms", 500)
+        daemon.command("freeze")
+        wake = daemon.wait_event("wake", timeout=5)
+        self.assertEqual(wake["reason"], "max_freeze")
+        daemon.wait_event("thawed")
+        self.assert_running(daemon)
+
+
+class IdleTest(ZerodCase):
+    def wake_by_new_connection(self, **kwargs):
+        daemon = self.start(*IDLE, **kwargs)
+        since = 0
+        for _ in range(2):
+            daemon.wait_event("frozen", since)
+            self.assert_frozen(daemon)
+            mark = daemon.mark()
+            self.assertEqual(fetch(daemon.port), (200, b"ok\n"))
+            self.assertEqual(
+                daemon.wait_event("wake", mark)["reason"], "listener")
+            since = mark
+        self.assertGreaterEqual(daemon.status()["wakes"], 2)
+
+    def test_wake_by_new_connection(self):
+        self.wake_by_new_connection()
+
+    def test_wake_by_new_connection_pyserver(self):
+        self.wake_by_new_connection(app="pyserver")
+
+    def wake_by_open_connection(self, **kwargs):
+        daemon = self.start(*IDLE, **kwargs)
+        conn = self.connect(daemon)
+        self.assertEqual(conn.get("/")[1], b"ok\n")
+        mark = 0
+        for _ in range(3):
+            daemon.wait_event("frozen", mark)
+            self.assert_frozen(daemon)
+            mark = daemon.mark()
+            self.assertEqual(conn.get("/"), (200, b"ok\n"))
+            self.assertEqual(
+                daemon.wait_event("wake", mark)["reason"], "conn")
+
+    def test_wake_by_data_on_open_connection(self):
+        self.wake_by_open_connection()
+
+    def test_wake_by_data_on_open_connection_pyserver(self):
+        self.wake_by_open_connection(app="pyserver")
+
+    def test_wake_when_client_closes_open_connection(self):
+        daemon = self.start(*IDLE)
+        conn = self.connect(daemon)
+        conn.get("/")
+        daemon.wait_event("frozen")
+        mark = daemon.mark()
+        conn.close()
+        self.assertEqual(daemon.wait_event("wake", mark)["reason"], "conn")
+
+    def test_half_closed_socket_does_not_wake_forever(self):
+        # An app that never closes what it accepted.
+        port = free_port()
+        app = ("import socket\n"
+               "s = socket.create_server(('127.0.0.1', %d))\n"
+               "print('ready', flush=True)\n"
+               "held = []\n"
+               "while True:\n"
+               "    held.append(s.accept()[0])\n" % port)
+        daemon = self.start(*IDLE, port=port, command=[PYTHON, "-c", app])
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(client.close)
+        client.shutdown(socket.SHUT_WR)
+        mark = daemon.mark()
+        daemon.wait_event("frozen", mark)
+        mark = daemon.mark()
+        time.sleep(2)
+        self.assertEqual(daemon.seen("wake", mark), [], daemon.log())
+        self.assert_frozen(daemon)
+
+    def server_close(self, **kwargs):
+        daemon = self.start(*IDLE, **kwargs)
+        # While running, with the idle sampler borrowing sockets.
+        conn = self.connect(daemon)
+        conn.get("/")
+        time.sleep(0.3)
+        self.assertEqual(conn.get("/close"), (200, b"bye\n"))
+        conn.expect_eof()
+        # Across a freeze: any duplicate the daemon kept would hold back FIN.
+        conn = self.connect(daemon)
+        conn.get("/")
+        mark = daemon.mark()
+        daemon.wait_event("frozen", mark)
+        self.assertEqual(conn.get("/close"), (200, b"bye\n"))
+        conn.expect_eof()
+
+    def test_server_close_reaches_client(self):
+        self.server_close()
+
+    def test_server_close_reaches_client_pyserver(self):
+        self.server_close(app="pyserver")
+
+    def in_flight(self, **kwargs):
+        daemon = self.start(*IDLE, **kwargs)
+        conn = self.connect(daemon)
+        conn.get("/")
+        mark = daemon.mark()
+        start = time.monotonic()
+        self.assertEqual(conn.get("/slow?ms=3000"), (200, b"slow\n"))
+        elapsed = time.monotonic() - start
+        during = daemon.events[mark:]
+        self.assertEqual([e for e in during if e["ev"] == "frozen"], [],
+                         daemon.log())
+        self.assertLess(elapsed, 4.5)
+        daemon.wait_event("frozen", mark)
+
+    def test_slow_request_is_not_frozen(self):
+        self.in_flight()
+
+    def test_slow_request_is_not_frozen_pyserver(self):
+        self.in_flight(app="pyserver")
+
+
+class HealthTest(ZerodCase):
+    def health(self, daemon):
+        conn = Conn(daemon.health_port, timeout=5)
+        try:
+            code, body = conn.get("/healthz")
+        finally:
+            conn.close()
+        return code, json.loads(body)
+
+    def test_answers_without_thawing(self):
+        daemon = self.start(*IDLE)
+        code, status = self.health(daemon)
+        self.assertEqual((code, status["ok"]), (200, True))
+        daemon.wait_event("frozen")
+        mark = daemon.mark()
+        for _ in range(10):
+            code, status = self.health(daemon)
+            self.assertEqual((code, status["state"]), (200, "frozen"))
+            time.sleep(0.05)
+        self.assert_frozen(daemon)
+        self.assertEqual(daemon.seen("wake", mark), [], daemon.log())
+        self.assertEqual(daemon.seen("thawed", mark), [], daemon.log())
+
+
+@unittest.skipUnless(has_swap(), "reclaim of anonymous memory needs swap")
+class ReclaimTest(ZerodCase):
+    MEM = 64
+
+    def reclaim(self, mode):
+        daemon = self.start(*MANUAL, "--reclaim", "--prefetch", mode,
+                            mem=self.MEM)
+        path = "/touch?mb=%d" % self.MEM
+        code, checksum = fetch(daemon.port, path)
+        self.assertEqual(code, 200)
+
+        # Twice: the second round starts from pages that have swap slots.
+        for wake_by in ("control", "listener"):
+            before = daemon.status()["mem_current"]
+            self.assertGreater(before, self.MEM * MIB)
+            mark = daemon.mark()
+            daemon.command("freeze")
+            status = daemon.status()
+            self.assertLess(status["mem_current"], before - 48 * MIB, status)
+            self.assertGreater(status["swap_current"], 48 * MIB, status)
+            self.assertLess(
+                int(read_file(daemon.workload + "/memory.current")),
+                16 * MIB)
+            event = daemon.wait_event("reclaimed", mark)
+            self.assertLess(event["after"], event["before"], event)
+
+            mark = daemon.mark()
+            if wake_by == "control":
+                daemon.command("thaw")
+                if mode == "none":
+                    time.sleep(0.3)
+                    self.assertEqual(daemon.seen("prefetched", mark), [])
+                    self.assertLess(daemon.status()["mem_current"],
+                                    32 * MIB)
+                else:
+                    # Before any request: only prefetch can bring it back.
+                    done = daemon.wait_event("prefetched", mark, timeout=30)
+                    self.assertGreater(done["pages"], 48 * MIB // 4096, done)
+                    self.assertGreater(daemon.status()["mem_current"],
+                                       48 * MIB)
+            self.assertEqual(fetch(daemon.port, path, 30), (200, checksum))
+            self.assertEqual(
+                fetch(daemon.port, path + "&rand=1", 30), (200, checksum))
+            self.assertEqual(
+                daemon.wait_event("wake", mark)["reason"], wake_by)
+
+    def test_prefetch_none(self):
+        self.reclaim("none")
+
+    def test_prefetch_before(self):
+        self.reclaim("before")
+
+    def test_prefetch_during(self):
+        self.reclaim("during")
+
+
+class LifecycleTest(ZerodCase):
+    def test_exit_status_propagates(self):
+        daemon = self.start(
+            *MANUAL, ready=False,
+            command=[PYTHON, "-c", "import time, sys; time.sleep(0.5); "
+                     "sys.exit(7)"])
+        self.assertEqual(daemon.wait_exit(), 7, daemon.log())
+        self.assertEqual(daemon.wait_event("app_exit")["status"], 7)
+
+    def assert_all_gone(self, daemon):
+        wait_for(lambda: not alive(daemon.app_pid), 10, "app to exit")
+        wait_for(lambda: not os.path.exists(daemon.scope), 10,
+                 "scope %s to vanish" % daemon.scope)
+
+    def signal_while_frozen(self, signum, group=False):
+        daemon = self.start(*MANUAL)
+        daemon.command("freeze")
+        self.assert_frozen(daemon)
+        if group:
+            os.killpg(daemon.proc.pid, signum)
+        else:
+            os.kill(daemon.pid, signum)
+        daemon.wait_exit()
+        self.assert_all_gone(daemon)
+
+    def test_sigterm_while_frozen(self):
+        self.signal_while_frozen(signal.SIGTERM)
+
+    def test_sigint_to_process_group_while_frozen(self):
+        self.signal_while_frozen(signal.SIGINT, group=True)
+
+    def test_sigkill_while_frozen_leaves_app_thawed(self):
+        daemon = self.start(*MANUAL)
+        daemon.command("freeze")
+        self.assert_frozen(daemon)
+        os.kill(daemon.pid, signal.SIGKILL)
+        wait_for(lambda: not alive(daemon.pid), 5, "daemon to die")
+        wait_for(lambda: frozen_flag(daemon.workload) == "0", 5,
+                 "watchdog to thaw the app")
+        self.assertTrue(alive(daemon.app_pid))
+        self.assertEqual(fetch(daemon.port), (200, b"ok\n"))
+        # Nothing is left to manage the orphaned app; it is ours to stop.
+        daemon.kill_scope()
+        self.assert_all_gone(daemon)
+
+    def test_sigkill_of_process_group_never_leaves_app_frozen(self):
+        daemon = self.start(*MANUAL)
+        daemon.command("freeze")
+        os.killpg(daemon.proc.pid, signal.SIGKILL)
+        wait_for(lambda: not alive(daemon.pid), 5, "daemon to die")
+
+        def dead_or_thawed():
+            try:
+                return (not alive(daemon.app_pid)
+                        or frozen_flag(daemon.workload) == "0")
+            except FileNotFoundError:
+                return True
+        wait_for(dead_or_thawed, 5, "app left frozen")
+        daemon.kill_scope()
+        self.assert_all_gone(daemon)
+
+
+if __name__ == "__main__":
+    unittest.main()
