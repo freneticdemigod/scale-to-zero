@@ -4,6 +4,7 @@
 struct options {
 	int port;
 	long idle_ms;
+	long inflight_ms;
 	const char *control;
 	char **cmd;
 };

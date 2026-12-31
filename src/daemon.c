@@ -1,11 +1,13 @@
 #include "daemon.h"
 #include "cgroup.h"
+#include "idle.h"
 #include "server.h"
 #include "util.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +21,7 @@
 #define FREEZE_TIMEOUT_MS 2000
 #define STOP_GRACE_NS (10000 * MS_NS)
 
-enum { TAG_SIGNAL, TAG_CONTROL, TAG_CLIENT };
+enum { TAG_SIGNAL, TAG_CONTROL, TAG_LISTENER, TAG_CLIENT };
 
 struct daemon {
 	const struct options *opt;
@@ -35,6 +37,9 @@ struct daemon {
 	int status;		/* exit status we will return */
 	uint64_t stop_deadline;	/* 0 until asked to stop */
 
+	struct idle idle;
+	uint64_t last_activity, next_sample, sample_every;
+
 	bool frozen;
 	unsigned long wakes, freezes;
 };
@@ -45,6 +50,28 @@ static void watch_fd(struct daemon *d, int fd, uint32_t events, uint32_t tag)
 
 	if (epoll_ctl(d->epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
 		die("epoll_ctl: %s", strerror(errno));
+}
+
+static void listener_found(void *ctx, int fd)
+{
+	/* Edge-triggered: we never accept, so the queue may stay full. */
+	watch_fd(ctx, fd, EPOLLIN | EPOLLET, TAG_LISTENER);
+}
+
+static void listener_lost(void *ctx, int fd)
+{
+	struct daemon *d = ctx;
+
+	/* The app still holds the file, so close() would not remove this. */
+	if (epoll_ctl(d->epfd, EPOLL_CTL_DEL, fd, NULL) < 0)
+		warn("epoll_ctl del: %s", strerror(errno));
+}
+
+static bool readable(int fd)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+
+	return poll(&p, 1, 0) > 0;
 }
 
 static void status_json(struct daemon *d, char *out, size_t cap)
@@ -102,6 +129,12 @@ static void freeze(struct daemon *d)
 		abort_freeze(d, "timeout");
 		return;
 	}
+	/* A connection may have arrived while we were freezing. */
+	if (d->idle.listener >= 0 && readable(d->idle.listener)) {
+		d->last_activity = now_ns();
+		abort_freeze(d, "queued_connection");
+		return;
+	}
 	d->frozen = true;
 	d->freezes++;
 	event("frozen", ",\"freeze_us\":%" PRIu64,
@@ -122,6 +155,31 @@ static void wake(struct daemon *d, const char *reason)
 	event("thawed", ",\"thaw_us\":%" PRIu64, (now_ns() - start) / US_NS);
 	d->frozen = false;
 	d->wakes++;
+	d->last_activity = d->next_sample = now_ns();
+}
+
+static void listener_event(struct daemon *d)
+{
+	if (!d->frozen)
+		d->last_activity = now_ns();
+	else if (d->idle.listener >= 0 && readable(d->idle.listener))
+		wake(d, "listener");	/* not an edge from before */
+}
+
+/* Sample the app while it runs, and freeze it once it has been idle. */
+static void tick(struct daemon *d, uint64_t now)
+{
+	if (d->frozen || d->stop_deadline || now < d->next_sample)
+		return;
+	idle_sample(&d->idle, &d->cg);
+	d->next_sample = now + d->sample_every;
+	if (d->idle.active)
+		d->last_activity = now;
+	/* Without the listener nothing could wake the app again. */
+	if (!d->opt->idle_ms || d->idle.listener < 0 || d->idle.inflight)
+		return;
+	if (now - d->last_activity >= (uint64_t)d->opt->idle_ms * MS_NS)
+		freeze(d);
 }
 
 static void command(struct daemon *d, int i)
@@ -269,6 +327,8 @@ static void loop(struct daemon *d)
 			else if (d->stop_deadline < next)
 				next = d->stop_deadline;
 		}
+		if (!d->frozen && !d->stop_deadline && d->next_sample < next)
+			next = d->next_sample;
 		if (next != UINT64_MAX)
 			timeout = next > now ?
 				  (int)((next - now) / MS_NS) + 1 : 0;
@@ -281,11 +341,15 @@ static void loop(struct daemon *d)
 
 			if (tag == TAG_SIGNAL)
 				signals(d);
+			else if (tag == TAG_LISTENER)
+				listener_event(d);
 			else if (tag == TAG_CONTROL)
 				server_accept(&d->srv, d->control_fd);
 			else if (server_read(&d->srv, (int)(tag - TAG_CLIENT)))
 				command(d, (int)(tag - TAG_CLIENT));
 		}
+		if (!d->app_exited)
+			tick(d, now_ns());
 	}
 }
 
@@ -309,8 +373,24 @@ int daemon_run(const struct options *opt)
 		d.control_fd = listen_unix(opt->control);
 		watch_fd(&d, d.control_fd, EPOLLIN, TAG_CONTROL);
 	}
+	d.idle = (struct idle){
+		.port = opt->port,
+		.inflight_ms = opt->inflight_ms,
+		.listener = -1,
+		.on_listener = listener_found,
+		.on_drop = listener_lost,
+		.ctx = &d,
+	};
+	/* min(idle / 10, 200 ms), and never a busy loop */
+	d.sample_every = 200 * MS_NS;
+	if (opt->idle_ms && opt->idle_ms < 2000)
+		d.sample_every = (uint64_t)opt->idle_ms * MS_NS / 10;
+	if (d.sample_every < MS_NS)
+		d.sample_every = MS_NS;
 	start_app(&d);
+	d.last_activity = d.next_sample = now_ns();
 	loop(&d);
+	idle_drop_listener(&d.idle);
 
 	answer_waiters(&d, "app exited");
 	cg_kill(&d.cg);	/* stragglers the app left behind */
