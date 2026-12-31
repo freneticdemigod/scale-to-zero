@@ -9,6 +9,7 @@
 
 struct conn_stat {
 	uint64_t inode, rx, tx;
+	uint32_t segs_in, segs_out;
 	bool pending;		/* a request awaits its response */
 };
 

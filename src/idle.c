@@ -26,19 +26,27 @@ static const struct conn_stat *previous(const struct idle *id, uint64_t inode)
 /* Was the last thing on this connection a request rather than a response? */
 static bool pending(const struct tcp_stat *st, const struct conn_stat *old)
 {
-	if (!st->rx)
+	uint32_t in = st->segs_in, out = st->segs_out;
+
+	if (!st->segs_in)
 		return false;
 	if (!st->tx)
 		return true;
 	if (st->rx_ago_ms != st->tx_ago_ms)
 		return st->rx_ago_ms < st->tx_ago_ms;
 	/*
-	 * Both within one kernel tick, so the timestamps cannot order them.
-	 * Fall back on what moved since the last look.
+	 * Both in the same millisecond, so the timestamps cannot order them:
+	 * a quick response, or a client that sent its next request at once.
+	 * More data segments in than out since the last look means the latter.
+	 * A response split over several segments can still hide it.
 	 */
-	if (!old || st->tx != old->tx)
-		return false;
-	return st->rx != old->rx || old->pending;
+	if (old) {
+		if (in == old->segs_in && out == old->segs_out)
+			return old->pending;
+		in -= old->segs_in;
+		out -= old->segs_out;
+	}
+	return in > out;
 }
 
 bool idle_inflight(const struct idle *id, uint64_t inode,
@@ -94,6 +102,8 @@ static bool sample_socket(int fd, uint64_t inode, void *ctx)
 	c->inode = inode;
 	c->rx = st.rx;
 	c->tx = st.tx;
+	c->segs_in = st.segs_in;
+	c->segs_out = st.segs_out;
 	c->pending = pending(&st, old);
 	if (!old || old->rx != c->rx || old->tx != c->tx)
 		id->active = true;

@@ -135,6 +135,8 @@ int tcp_stat(int fd, struct tcp_stat *st)
 	st->local_port = ntohs(((struct sockaddr_in *)&addr)->sin_port);
 	st->rx = ti.tcpi_bytes_received;
 	st->tx = ti.tcpi_bytes_sent;
+	st->segs_in = ti.tcpi_data_segs_in;
+	st->segs_out = ti.tcpi_data_segs_out;
 	st->rx_ago_ms = ti.tcpi_last_data_recv;
 	st->tx_ago_ms = ti.tcpi_last_data_sent;
 	st->unsent = ti.tcpi_notsent_bytes;

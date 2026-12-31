@@ -20,7 +20,8 @@ int sockets_visit(const pid_t *pids, int n, socket_fn fn, void *ctx);
 struct tcp_stat {
 	bool listening;
 	int local_port;
-	uint64_t rx, tx;	/* payload bytes */
+	uint64_t rx, tx;	/* bytes; rx also counts the peer's FIN */
+	uint32_t segs_in, segs_out;	/* segments carrying data */
 	uint32_t rx_ago_ms, tx_ago_ms;
 	uint32_t unsent;
 };
