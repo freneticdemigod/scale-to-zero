@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import tempfile
 import time
 import unittest
@@ -216,6 +217,25 @@ class IdleTest(ZerodCase):
 
     def test_slow_request_is_not_frozen_pyserver(self):
         self.in_flight(app="pyserver")
+
+
+class ControlTest(ZerodCase):
+    def test_socket_is_private_whatever_the_umask(self):
+        old = os.umask(0)
+        try:
+            daemon = self.start(*MANUAL)
+        finally:
+            os.umask(old)
+        mode = stat.S_IMODE(os.stat(daemon.control_path).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_second_daemon_does_not_take_over_the_socket(self):
+        first = self.start(*MANUAL)
+        # Same directory, hence the same control path.
+        second = Daemon(self.tmp, *MANUAL)
+        self.addCleanup(second.close)
+        self.assertEqual(second.wait_exit(), 1, second.log())
+        self.assertEqual(first.status()["app_pid"], first.app_pid)
 
 
 class HealthTest(ZerodCase):

@@ -12,21 +12,44 @@
 
 #define CLIENT_TIMEOUT_NS (5000 * MS_NS)
 
+/* True unless the socket at sa is known to have no listener left. */
+static bool in_use(const struct sockaddr_un *sa)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	bool used;
+
+	if (fd < 0)
+		die("control socket: %s", strerror(errno));
+	used = connect(fd, (const struct sockaddr *)sa, sizeof(*sa)) == 0 ||
+	       errno != ECONNREFUSED;
+	close(fd);
+	return used;
+}
+
 int listen_unix(const char *path)
 {
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	struct stat st;
-	int fd;
+	mode_t mask;
+	int fd, ret;
 
 	if (strlen(path) >= sizeof(sa.sun_path))
 		die("control path too long: %s", path);
 	strcpy(sa.sun_path, path);
 	/* A socket left by a killed daemon; never remove other files. */
-	if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode))
+	if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+		if (in_use(&sa))
+			die("control socket %s is in use", path);
 		unlink(path);
+	}
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-	    listen(fd, 16) < 0)
+	if (fd < 0)
+		die("control socket %s: %s", path, strerror(errno));
+	/* Whoever can connect controls the app: us only, whatever umask. */
+	mask = umask(0177);
+	ret = bind(fd, (struct sockaddr *)&sa, sizeof(sa));
+	umask(mask);
+	if (ret < 0 || listen(fd, 16) < 0)
 		die("control socket %s: %s", path, strerror(errno));
 	return fd;
 }
