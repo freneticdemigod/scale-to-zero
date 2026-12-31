@@ -72,8 +72,10 @@ Health port: answers every HTTP request itself, 200 with the status JSON,
 - Idleness while running: sample every min(idle/10, 200 ms). Sockets are
   borrowed only for the duration of the sample. Activity is a change in TCP_INFO
   byte counters, a new connection, or workload CPU above 1% of one core.
-  In flight = bytes received more recently than bytes sent, for at most
-  `--inflight-ms`.
+  In flight, for at most `--inflight-ms`, is judged on connections accepted
+  on `--port` only (on the app's own client connections "received last" means
+  done): data arrived and nothing was ever sent; or data arrived more
+  recently than it was sent; or unsent response bytes are still queued.
 - Reclaim in bounded chunks (32 MiB), checking for wake events between chunks.
 - Prefetch: after reclaim, record swapped pages from pagemap (off the wake
   path). On wake read one byte per page with `process_vm_readv`, split across
@@ -85,6 +87,32 @@ Health port: answers every HTTP request itself, 200 with the status JSON,
   child in `supervisor` holds a pipe and writes `cgroup.freeze=0` on EOF.
   It also has to cope with the daemon's own process group being signalled.
 - Child exit status becomes the daemon's exit status.
+
+## Behaviour worth knowing
+
+- TCP_INFO timestamps have 1 ms resolution. A quick response and a client
+  that sends its next request at once both read as a tie. Ties are broken by
+  data segment counts (more in than out since the last sample means a request
+  is waiting). This misses a response split over several segments: such a
+  request, if it then sleeps on a timer with no CPU use and no socket
+  traffic, can be frozen, and only new traffic or `--max-freeze-ms` wakes it.
+  The reverse error (a multi-segment upload answered within 1 ms) merely
+  delays freezing by up to `--inflight-ms`.
+- The unread-data, queued-connection and in-flight checks apply to manual
+  `freeze` too, which then answers `{"ok":false,"error":REASON}`. Reasons:
+  timeout, unread_data, queued_connection, in_flight, borrow_failed,
+  watch_failed. A wake during reclaim answers the pending `freeze` with
+  "woken during reclaim".
+- Peer FINs are not requests. A socket already half-closed or broken at
+  freeze time is left unwatched.
+- zerod must start as the only process in its cgroup (`scripts/run.sh`).
+- The app gets its own process group; SIGTERM, SIGINT and SIGHUP are
+  forwarded to it. After SIGTERM or SIGINT it has 10 s before being killed.
+- zerod exits when the app's first process does, killing any stragglers, so
+  the health port's 503 only reaches requests already queued at that moment.
+- A listener the app closes is released at the next sample (at most 200 ms).
+- `--prefetch before` runs on the wake path: the health port and control
+  socket do not answer until it finishes.
 
 ## Workloads
 
