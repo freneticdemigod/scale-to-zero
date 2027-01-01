@@ -79,10 +79,3 @@ more than the table above shows.
   server when it completes.
 - A server that closes and reopens its listener without a signal can get
   `EADDRINUSE` for up to 200 ms.
-
-## Tests
-
-    make && /usr/bin/python3 -m unittest discover -s tests
-
-36 end-to-end tests, about 40 s. The reclaim tests are skipped without swap.
-No test covers a wake that arrives in the middle of a reclaim.
